@@ -87,7 +87,7 @@ static TAKE: LazyLock<Script> = LazyLock::new(|| {
 local message = redis.call('LPOP', KEYS[1])
 if message then return message end
 if redis.call('LPOP', KEYS[2]) then return 0 end
-return false
+return nil
 ",
     )
 });
