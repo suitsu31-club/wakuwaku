@@ -51,7 +51,7 @@ use crate::effect::markers::Entity;
 use crate::query::{Execute, Query};
 use crate::redis::watch_hub::{Waiter, WatchHub};
 use crate::redis::{
-    Name, RedisSource, corrupted, deserialize_error, millis, serialize_error, tagged_pair,
+    Name, RedisSource, corrupted, deserialize_error, item_key, millis, serialize_error,
 };
 use futures_util::Stream;
 use kanau::message::{MessageDe, MessageSer};
@@ -66,39 +66,59 @@ use tokio::time::Instant;
 /// Names `N` and messages `B` of a pipe, without owning either.
 type Items<N, B> = PhantomData<fn(&N) -> B>;
 
-/// Pushes `ARGV[1]` to the list `KEYS[1]`, restarts its TTL of `ARGV[2]`
-/// ms, and wakes the receiver on the channel `ARGV[3]`.
-static PUSH: LazyLock<Script> = LazyLock::new(|| {
+/// Unless the list `KEYS[1]` ends with the close frame `c`, appends the
+/// message frame `m` followed by `ARGV[1]`, restarts the TTL of the list to
+/// `ARGV[2]` ms, and wakes the receiver.
+static SEND: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-redis.call('RPUSH', KEYS[1], ARGV[1])
+if redis.call('LINDEX', KEYS[1], -1) == 'c' then return end
+redis.call('RPUSH', KEYS[1], 'm' .. ARGV[1])
 redis.call('PEXPIRE', KEYS[1], ARGV[2])
-redis.call('PUBLISH', ARGV[3], '')
+redis.call('PUBLISH', KEYS[1], '')
 ",
     )
 });
 
-/// Pops the first message of `KEYS[1]` and returns it. Without one, pops
-/// the close marker of `KEYS[2]` and returns 0, or returns nil if the pipe
-/// is still open.
+/// Unless the list `KEYS[1]` already ends with the close frame `c`, appends
+/// it, restarts the TTL of the list to `ARGV[1]` ms, and wakes the receiver.
+static CLOSE: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+if redis.call('LINDEX', KEYS[1], -1) == 'c' then return end
+redis.call('RPUSH', KEYS[1], 'c')
+redis.call('PEXPIRE', KEYS[1], ARGV[1])
+redis.call('PUBLISH', KEYS[1], '')
+",
+    )
+});
+
+/// Pops the first message frame of the list `KEYS[1]` and returns its body.
+/// Returns 0, leaving it in place, if the first frame is the close, or nil
+/// if the list is empty.
 static TAKE: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-local message = redis.call('LPOP', KEYS[1])
-if message then return message end
-if redis.call('LPOP', KEYS[2]) then return 0 end
-return nil
+local frame = redis.call('LINDEX', KEYS[1], 0)
+if not frame then return nil end
+if frame == 'c' then return 0 end
+redis.call('LPOP', KEYS[1])
+return string.sub(frame, 2)
 ",
     )
 });
 
 /// Pipes of messages `B`, named by `N`.
 ///
-/// The receiver sees the close after every message sent before it. Every
-/// send and the close restart the TTL of what they write, so a pipe whose
-/// sender stopped without closing it disappears one TTL later, and a
+/// A pipe is one list holding its messages and then the close, so the
+/// receiver sees the close after every message sent before it and none sent
+/// after. Every send and the close restart the TTL of the list, so a pipe
+/// whose sender stopped without closing it disappears one TTL later, and a
 /// receiver that gets nothing for a whole TTL fails instead of waiting
 /// forever.
+///
+/// The close stays in the list until it expires, one TTL after the close,
+/// so a closed name takes a new pipe only after that.
 pub struct Pipe<N: ?Sized, B> {
     namespace: &'static str,
     ttl: Duration,
@@ -130,13 +150,11 @@ impl<N: ?Sized, B> Pipe<N, B> {
 impl<N: Name + ?Sized, B> Pipe<N, B> {
     /// Send `body` through `name`.
     ///
-    /// Sending after [`close`](Self::close) is allowed but the receiver
-    /// never reads it.
+    /// Sending after [`close`](Self::close) is allowed but changes nothing:
+    /// the receiver never reads it.
     pub fn send(&self, name: &N, body: B) -> PipeSend<N, B> {
-        let (messages, _) = self.keys(name);
         PipeSend {
-            channel: messages.clone(),
-            messages,
+            key: self.key(name),
             ttl: self.ttl,
             body,
             items: PhantomData,
@@ -144,12 +162,10 @@ impl<N: Name + ?Sized, B> Pipe<N, B> {
     }
 
     /// Close `name`: its receiver ends after taking the messages sent
-    /// before.
+    /// before. Closing it again changes nothing.
     pub fn close(&self, name: &N) -> PipeClose<N, B> {
-        let (channel, close) = self.keys(name);
         PipeClose {
-            close,
-            channel,
+            key: self.key(name),
             ttl: self.ttl,
             items: PhantomData,
         }
@@ -160,20 +176,17 @@ impl<N: Name + ?Sized, B> Pipe<N, B> {
     /// Taking a message removes it, so a pipe must have one receiver at a
     /// time.
     pub fn receive(&self, name: &N, hub: &WatchHub) -> PipeReceive<N, B> {
-        let (messages, close) = self.keys(name);
         PipeReceive {
-            messages,
-            close,
+            key: self.key(name),
             ttl: self.ttl,
             hub: hub.clone(),
             items: PhantomData,
         }
     }
 
-    /// The message and close keys of `name`. The message key is also the
-    /// channel that wakes the receiver.
-    fn keys(&self, name: &N) -> (Vec<u8>, Vec<u8>) {
-        tagged_pair("Pipe", self.namespace, name, b":m", b":c")
+    /// The list of `name`, also the channel that wakes its receiver.
+    fn key(&self, name: &N) -> Vec<u8> {
+        item_key("Pipe", self.namespace, name)
     }
 }
 
@@ -196,27 +209,9 @@ impl<N: ?Sized, B> Debug for Pipe<N, B> {
 
 impl<N: ?Sized, B> Entity for Pipe<N, B> {}
 
-/// Push `value` to the list `key`, restart its TTL, and wake the receiver
-/// on `channel`.
-async fn push(
-    key: &[u8],
-    value: &[u8],
-    channel: &[u8],
-    ttl: Duration,
-    conn: &mut (impl ConnectionLike + Send),
-) -> RedisResult<()> {
-    PUSH.key(key)
-        .arg(value)
-        .arg(millis(ttl))
-        .arg(channel)
-        .invoke_async(conn)
-        .await
-}
-
 /// Query from [`Pipe::send`].
 pub struct PipeSend<N: ?Sized, B> {
-    messages: Vec<u8>,
-    channel: Vec<u8>,
+    key: Vec<u8>,
     ttl: Duration,
     body: B,
     items: Items<N, B>,
@@ -237,14 +232,17 @@ where
 
     async fn execute(self, conn: &mut C) -> RedisResult<()> {
         let body = self.body.to_bytes().map_err(serialize_error)?;
-        push(&self.messages, &body, &self.channel, self.ttl, conn).await
+        SEND.key(&self.key)
+            .arg(&*body)
+            .arg(millis(self.ttl))
+            .invoke_async(conn)
+            .await
     }
 }
 
 /// Query from [`Pipe::close`].
 pub struct PipeClose<N: ?Sized, B> {
-    close: Vec<u8>,
-    channel: Vec<u8>,
+    key: Vec<u8>,
     ttl: Duration,
     items: Items<N, B>,
 }
@@ -262,15 +260,18 @@ where
     type Error = RedisError;
 
     async fn execute(self, conn: &mut C) -> RedisResult<()> {
-        push(&self.close, b"", &self.channel, self.ttl, conn).await
+        CLOSE
+            .key(&self.key)
+            .arg(millis(self.ttl))
+            .invoke_async(conn)
+            .await
     }
 }
 
 /// Query from [`Pipe::receive`]. Taking messages removes them, so it is a
 /// write.
 pub struct PipeReceive<N: ?Sized, B> {
-    messages: Vec<u8>,
-    close: Vec<u8>,
+    key: Vec<u8>,
     ttl: Duration,
     hub: WatchHub,
     items: Items<N, B>,
@@ -292,9 +293,8 @@ where
     async fn execute(self, conn: &mut C) -> RedisResult<PipeReceiver<B, C>> {
         Ok(PipeReceiver {
             conn: conn.clone(),
-            waiter: self.hub.waiter(self.messages.clone()),
-            messages: self.messages,
-            close: self.close,
+            waiter: self.hub.waiter(self.key.clone()),
+            key: self.key,
             ttl: self.ttl,
             closed: false,
             bodies: PhantomData,
@@ -309,13 +309,9 @@ enum Taken {
     Empty,
 }
 
-/// Take the next message of `messages`, or the close marker of `close`.
-async fn take(
-    messages: &[u8],
-    close: &[u8],
-    conn: &mut (impl ConnectionLike + Send),
-) -> RedisResult<Taken> {
-    let reply: Value = TAKE.key(messages).key(close).invoke_async(conn).await?;
+/// Take the next message of the list `key`, or find its close.
+async fn take(key: &[u8], conn: &mut (impl ConnectionLike + Send)) -> RedisResult<Taken> {
+    let reply: Value = TAKE.key(key).invoke_async(conn).await?;
     match reply {
         Value::BulkString(message) => Ok(Taken::Message(message)),
         Value::Int(0) => Ok(Taken::Closed),
@@ -329,8 +325,7 @@ async fn take(
 pub struct PipeReceiver<B, C> {
     conn: C,
     waiter: Waiter,
-    messages: Vec<u8>,
-    close: Vec<u8>,
+    key: Vec<u8>,
     ttl: Duration,
     closed: bool,
     bodies: PhantomData<fn() -> B>,
@@ -348,7 +343,7 @@ impl<B: MessageDe, C: ConnectionLike + Send> PipeReceiver<B, C> {
         }
         let mut turns = self.waiter.turns(Instant::now().checked_add(self.ttl));
         while turns.next().await {
-            match take(&self.messages, &self.close, &mut self.conn).await? {
+            match take(&self.key, &mut self.conn).await? {
                 Taken::Message(body) => {
                     return B::from_bytes(&body).map(Some).map_err(deserialize_error);
                 }
@@ -377,7 +372,7 @@ impl<B: MessageDe, C: ConnectionLike + Send> PipeReceiver<B, C> {
 impl<B, C> Debug for PipeReceiver<B, C> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipeReceiver")
-            .field("messages", &String::from_utf8_lossy(&self.messages))
+            .field("key", &String::from_utf8_lossy(&self.key))
             .field("ttl", &self.ttl)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
