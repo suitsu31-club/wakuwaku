@@ -1,8 +1,10 @@
 //! One-way message pipes from one sender to one receiver.
 //!
-//! The receiver gets each message once, in the order they were sent, until
-//! the sender closes the pipe. Taking a message removes it, so a receiver
-//! that fails after taking one loses it. See the
+//! The receiver gets each message in the order they were sent, until the
+//! sender closes the pipe. A message leaves the pipe only when the receiver
+//! asks for the one after it, so a dropped or failed
+//! [`recv`](PipeReceiver::recv) loses nothing, and a receiver that replaces
+//! a failed one may get the last message of the failed one again. See the
 //! [pipes guide](https://www.wakuwaku.rs/en/docs/data/redis/pipe).
 //!
 //! ```no_run
@@ -68,11 +70,14 @@ type Items<N, B> = PhantomData<fn(&N) -> B>;
 
 /// Unless the list `KEYS[1]` ends with the close frame `c`, appends the
 /// message frame `m` followed by `ARGV[1]`, restarts the TTL of the list to
-/// `ARGV[2]` ms, and wakes the receiver.
+/// `ARGV[2]` ms, and wakes the receiver. A new list starts with a count of
+/// 0 messages taken.
 static SEND: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-if redis.call('LINDEX', KEYS[1], -1) == 'c' then return end
+local last = redis.call('LINDEX', KEYS[1], -1)
+if last == 'c' then return end
+if not last then redis.call('RPUSH', KEYS[1], '0') end
 redis.call('RPUSH', KEYS[1], 'm' .. ARGV[1])
 redis.call('PEXPIRE', KEYS[1], ARGV[2])
 redis.call('PUBLISH', KEYS[1], '')
@@ -82,10 +87,13 @@ redis.call('PUBLISH', KEYS[1], '')
 
 /// Unless the list `KEYS[1]` already ends with the close frame `c`, appends
 /// it, restarts the TTL of the list to `ARGV[1]` ms, and wakes the receiver.
+/// A new list starts with a count of 0 messages taken.
 static CLOSE: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-if redis.call('LINDEX', KEYS[1], -1) == 'c' then return end
+local last = redis.call('LINDEX', KEYS[1], -1)
+if last == 'c' then return end
+if not last then redis.call('RPUSH', KEYS[1], '0') end
 redis.call('RPUSH', KEYS[1], 'c')
 redis.call('PEXPIRE', KEYS[1], ARGV[1])
 redis.call('PUBLISH', KEYS[1], '')
@@ -93,29 +101,44 @@ redis.call('PUBLISH', KEYS[1], '')
     )
 });
 
-/// Pops the first message frame of the list `KEYS[1]` and returns its body.
-/// Returns 0, leaving it in place, if the first frame is the close, or nil
-/// if the list is empty.
+/// The list `KEYS[1]` starts with the count of messages taken from it. If
+/// the receiver has delivered `ARGV[1]` messages, one more than that count,
+/// pops the first message frame and raises the count; retried, this pops
+/// nothing more. Then returns the count and the body of the first message
+/// frame, leaving it in place. Returns 0 if the first frame is the close,
+/// nil without a frame or a list, -1 if `ARGV[1]` is neither 0, the count
+/// nor one more, or -2 if the list does not start with a count.
 static TAKE: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-local frame = redis.call('LINDEX', KEYS[1], 0)
+local header = redis.call('LINDEX', KEYS[1], 0)
+if not header then return nil end
+local taken = tonumber(header)
+if not taken then return -2 end
+local frame = redis.call('LINDEX', KEYS[1], 1)
+local delivered = tonumber(ARGV[1])
+if delivered > 0 and delivered ~= taken then
+  if delivered ~= taken + 1 or not frame or frame == 'c' then return -1 end
+  redis.call('LSET', KEYS[1], 1, ARGV[1])
+  redis.call('LPOP', KEYS[1])
+  taken = delivered
+  frame = redis.call('LINDEX', KEYS[1], 1)
+end
 if not frame then return nil end
 if frame == 'c' then return 0 end
-redis.call('LPOP', KEYS[1])
-return string.sub(frame, 2)
+return {taken, string.sub(frame, 2)}
 ",
     )
 });
 
 /// Pipes of messages `B`, named by `N`.
 ///
-/// A pipe is one list holding its messages and then the close, so the
-/// receiver sees the close after every message sent before it and none sent
-/// after. Every send and the close restart the TTL of the list, so a pipe
-/// whose sender stopped without closing it disappears one TTL later, and a
-/// receiver that gets nothing for a whole TTL fails instead of waiting
-/// forever.
+/// A pipe is one list holding the count of messages taken from it, the
+/// messages not taken yet and then the close, so the receiver sees the
+/// close after every message sent before it and none sent after. Every send
+/// and the close restart the TTL of the list, so a pipe whose sender
+/// stopped without closing it disappears one TTL later, and a receiver that
+/// gets nothing for a whole TTL fails instead of waiting forever.
 ///
 /// The close stays in the list until it expires, one TTL after the close,
 /// so a closed name takes a new pipe only after that.
@@ -173,8 +196,8 @@ impl<N: Name + ?Sized, B> Pipe<N, B> {
 
     /// Receive the messages of `name`, woken by `hub`.
     ///
-    /// Taking a message removes it, so a pipe must have one receiver at a
-    /// time.
+    /// Messages leave the pipe as the receiver moves past them, so a pipe
+    /// must have one receiver at a time.
     pub fn receive(&self, name: &N, hub: &WatchHub) -> PipeReceive<N, B> {
         PipeReceive {
             key: self.key(name),
@@ -268,7 +291,7 @@ where
     }
 }
 
-/// Query from [`Pipe::receive`]. Taking messages removes them, so it is a
+/// Query from [`Pipe::receive`]. Receiving removes messages, so it is a
 /// write.
 pub struct PipeReceive<N: ?Sized, B> {
     key: Vec<u8>,
@@ -296,6 +319,7 @@ where
             waiter: self.hub.waiter(self.key.clone()),
             key: self.key,
             ttl: self.ttl,
+            delivered: 0,
             closed: false,
             bodies: PhantomData,
         })
@@ -304,18 +328,38 @@ where
 
 /// What one take found.
 enum Taken {
-    Message(Vec<u8>),
+    /// The message after the first `number - 1` ones of the pipe.
+    Message {
+        number: u64,
+        body: Vec<u8>,
+    },
     Closed,
     Empty,
 }
 
-/// Take the next message of the list `key`, or find its close.
-async fn take(key: &[u8], conn: &mut (impl ConnectionLike + Send)) -> RedisResult<Taken> {
-    let reply: Value = TAKE.key(key).invoke_async(conn).await?;
+/// Move past the first `delivered` messages of the list `key`, then read
+/// the next one or find its close.
+async fn take(
+    key: &[u8],
+    delivered: u64,
+    conn: &mut (impl ConnectionLike + Send),
+) -> RedisResult<Taken> {
+    let reply: Value = TAKE.key(key).arg(delivered).invoke_async(conn).await?;
     match reply {
-        Value::BulkString(message) => Ok(Taken::Message(message)),
+        Value::Array(reply) => match <[Value; 2]>::try_from(reply) {
+            Ok([Value::Int(taken), Value::BulkString(body)]) => u64::try_from(taken)
+                .ok()
+                .and_then(|taken| taken.checked_add(1))
+                .map(|number| Taken::Message { number, body })
+                .ok_or_else(|| corrupted("invalid pipe taken count")),
+            _ => Err(corrupted("unexpected pipe take reply")),
+        },
         Value::Int(0) => Ok(Taken::Closed),
         Value::Nil => Ok(Taken::Empty),
+        Value::Int(-1) => Err(gone(
+            "the pipe changed under its receiver: another receiver read it, or a new pipe took its name",
+        )),
+        Value::Int(-2) => Err(corrupted("pipe list without a taken count")),
         _ => Err(corrupted("unexpected pipe take reply")),
     }
 }
@@ -327,6 +371,9 @@ pub struct PipeReceiver<B, C> {
     waiter: Waiter,
     key: Vec<u8>,
     ttl: Duration,
+    /// Messages returned so far, counted from the start of the pipe. The
+    /// next take moves past them.
+    delivered: u64,
     closed: bool,
     bodies: PhantomData<fn() -> B>,
 }
@@ -335,16 +382,26 @@ impl<B: MessageDe, C: ConnectionLike + Send> PipeReceiver<B, C> {
     /// Take the next message, waiting for it. `None` once the sender closed
     /// the pipe.
     ///
+    /// Cancel-safe: the message leaves the pipe only on the next call, so
+    /// if this future is dropped or fails, for example on a response
+    /// timeout, the next call returns the same message. A message that
+    /// cannot be decoded is skipped: this call returns its error and the
+    /// next one moves on.
+    ///
     /// Fails if nothing arrives for a whole TTL: the pipe is then
-    /// abandoned. A failed read may be retried.
+    /// abandoned. Also fails if the pipe changed under this receiver, as
+    /// when a second receiver moved past messages this one did not get.
     pub async fn recv(&mut self) -> RedisResult<Option<B>> {
         if self.closed {
             return Ok(None);
         }
         let mut turns = self.waiter.turns(Instant::now().checked_add(self.ttl));
         while turns.next().await {
-            match take(&self.key, &mut self.conn).await? {
-                Taken::Message(body) => {
+            match take(&self.key, self.delivered, &mut self.conn).await? {
+                Taken::Message { number, body } => {
+                    // Counted only once nothing can stop this call from
+                    // returning it.
+                    self.delivered = number;
                     return B::from_bytes(&body).map(Some).map_err(deserialize_error);
                 }
                 Taken::Closed => {
@@ -374,6 +431,7 @@ impl<B, C> Debug for PipeReceiver<B, C> {
         f.debug_struct("PipeReceiver")
             .field("key", &String::from_utf8_lossy(&self.key))
             .field("ttl", &self.ttl)
+            .field("delivered", &self.delivered)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
