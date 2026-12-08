@@ -2251,9 +2251,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -3976,7 +3976,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wakuwaku"
-version = "1.0.0-rc4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3995,7 +3995,7 @@ dependencies = [
 
 [[package]]
 name = "wakuwaku-entity"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "either",
@@ -4015,7 +4015,7 @@ dependencies = [
 
 [[package]]
 name = "wakuwaku-iggy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
