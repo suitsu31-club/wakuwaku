@@ -12,7 +12,7 @@ kanau.workspace = true
 thiserror = "2"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio"], optional = true }
 either = { version = "1.15", optional = true }
-redis = { version = "1.0", default-features = false, features = ["tokio-comp", "script"], optional = true }
+redis = { version = "1.0", default-features = false, features = ["tokio-comp", "script", "connection-manager"], optional = true }
 blake3 = { version = "1.8", optional = true }
 getrandom = { version = "0.4", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }

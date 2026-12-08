@@ -1,7 +1,7 @@
 //! Redis as a data source.
 //!
 //! [`RedisSource`] runs each query on a clone of an async connection. With
-//! the default [`MultiplexedConnection`] (or a cluster or managed
+//! the default [`ConnectionManager`] (or a multiplexed or cluster
 //! connection), clones share one socket, so this is cheap.
 //!
 //! ```no_run
@@ -34,7 +34,7 @@
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let client = redis::Client::open("redis://127.0.0.1/")?;
 //! let db: Db<RedisSource, ReadWrite> =
-//!     Db::new(RedisSource::new(client.get_multiplexed_async_connection().await?));
+//!     Db::new(RedisSource::new(client.get_connection_manager().await?));
 //! db.process(StoreSession { token: "abc".into(), user: 7 }).await?;
 //! # Ok(())
 //! # }
@@ -65,14 +65,14 @@ pub mod watch_hub;
 
 use crate::query::{DataSource, Execute};
 use kanau::message::{DeserializeError, SerializeError};
-use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::aio::{ConnectionLike, ConnectionManager};
 use redis::{ErrorKind, RedisError};
 use std::io::Write as _;
 use std::time::Duration;
 
 /// A cloneable async Redis connection as a [`DataSource`].
 #[derive(Clone)]
-pub struct RedisSource<C = MultiplexedConnection> {
+pub struct RedisSource<C = ConnectionManager> {
     connection: C,
 }
 
