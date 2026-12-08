@@ -10,7 +10,7 @@ homepage.workspace = true
 [dependencies]
 kanau.workspace = true
 num_enum = "0.7"
-iggy = "0.11"
+iggy = "0.12"
 tokio.workspace = true
 futures-util = "0.3"
 bytes = "1"

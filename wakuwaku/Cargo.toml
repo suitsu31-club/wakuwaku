@@ -24,7 +24,7 @@ wakuwaku-entity = { version = "0.4", path = "../wakuwaku-entity", default-featur
 
 # Optional features
 tonic = { version = "0.14", optional = true }
-iggy = { version = "0.11", optional = true }
+iggy = { version = "0.12", optional = true }
 sqlx = { version = "0.9", default-features = false, optional = true }
 redis = { version = "1.0", default-features = false, optional = true }
 meilisearch-sdk = { version = "0.33", default-features = false, optional = true }

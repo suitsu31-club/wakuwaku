@@ -20,7 +20,8 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use iggy::prelude::{
     Consumer, ConsumerOffsetClient, Identifier, IggyClient, IggyMessage, IggyMessageHeader,
-    MessageClient, Partitioning, PolledMessages, PollingStrategy, TopicClient, TopicCreateOptions,
+    MessageClient, Partitioning, PollOptions, PolledMessages, PollingStrategy, TopicClient,
+    TopicCreateOptions,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -322,17 +323,14 @@ impl<L: HandlerList> PartitionTask<L> {
             (&*self.client, &self.consumer, &self.stream, self.partition);
         let strategy = cursor.strategy();
         let strategy = &strategy;
-        let count = self.config.poll_count;
+        // The offset is stored by `store` once the batch is handled, so the
+        // poll itself commits nothing (the default `CommitPolicy::Manual`).
+        let options = PollOptions {
+            count: self.config.poll_count,
+            ..PollOptions::default()
+        };
         until_ok("poll messages", self.delays(), move || {
-            client.poll_messages(
-                stream,
-                topic,
-                Some(partition),
-                consumer,
-                strategy,
-                count,
-                false,
-            )
+            client.poll_messages(stream, topic, partition, consumer, strategy, options)
         })
         .await
     }
